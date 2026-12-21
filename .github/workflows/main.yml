@@ -1,4 +1,4 @@
-name: FarmBot Fabric 1.21.4
+name: FarmBot Fabric 1.21.4 FIX
 
 on:
   workflow_dispatch:
@@ -11,7 +11,6 @@ permissions:
 
 jobs:
   build:
-    name: Compile FarmBot
     runs-on: ubuntu-latest
     timeout-minutes: 30
 
@@ -24,31 +23,135 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
-          cache: gradle
 
-      - name: Setup Gradle
+      - name: Extract ZIP files
+        shell: bash
+        run: |
+          mkdir -p .farmbot-unpacked
+          while IFS= read -r -d '' file; do
+            echo "Extracting: $file"
+            unzip -oq "$file" -d .farmbot-unpacked
+          done < <(find . -maxdepth 3 -type f -name '*.zip' \
+            -not -path './.farmbot-unpacked/*' \
+            -not -path './.git/*' -print0)
+
+      - name: Find FarmBot project
+        id: locate
+        shell: bash
+        run: |
+          PROJECT=$(find . -type f -name build.gradle \
+            -not -path './.git/*' \
+            -not -path './.gradle/*' \
+            -printf '%h\n' | head -n 1)
+
+          if [ -z "$PROJECT" ]; then
+            META=$(find . -type f \
+              -path '*/src/main/resources/fabric.mod.json' \
+              -print -quit)
+
+            if [ -z "$META" ]; then
+              echo "ERROR: Nie znaleziono źródeł moda!"
+              find . -maxdepth 4 -type f
+              exit 1
+            fi
+
+            PROJECT=$(dirname "$(dirname "$(dirname "$META")")")
+
+            cat > "$PROJECT/settings.gradle" <<'EOF'
+          pluginManagement {
+              repositories {
+                  maven { url = 'https://maven.fabricmc.net/' }
+                  gradlePluginPortal()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = 'FarmBot'
+          EOF
+
+            cat > "$PROJECT/gradle.properties" <<'EOF'
+          org.gradle.jvmargs=-Xmx3G
+          minecraft_version=1.21.4
+          yarn_mappings=1.21.4+build.8
+          loader_version=0.16.9
+          loom_version=1.9.2
+          fabric_api_version=0.119.2+1.21.4
+          mod_version=1.0.2
+          maven_group=pl.farmbot
+          archives_base_name=farmbot
+          EOF
+
+            cat > "$PROJECT/build.gradle" <<'EOF'
+          plugins {
+              id 'fabric-loom' version "${loom_version}"
+          }
+
+          version = project.mod_version
+          group = project.maven_group
+
+          base {
+              archivesName = project.archives_base_name
+          }
+
+          repositories {
+              mavenCentral()
+          }
+
+          dependencies {
+              minecraft "com.mojang:minecraft:${project.minecraft_version}"
+              mappings "net.fabricmc:yarn:${project.yarn_mappings}:v2"
+              modImplementation "net.fabricmc:fabric-loader:${project.loader_version}"
+              modImplementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_api_version}"
+          }
+
+          processResources {
+              inputs.property "version", project.version
+              filesMatching("fabric.mod.json") {
+                  expand "version": project.version
+              }
+          }
+
+          tasks.withType(JavaCompile).configureEach {
+              options.release = 21
+              options.encoding = 'UTF-8'
+          }
+          EOF
+
+            export META
+            python3 - <<'PY'
+          import json, os
+          p = os.environ["META"]
+          d = json.load(open(p))
+          d["version"] = "${version}"
+          d.setdefault("depends", {})["minecraft"] = "~1.21.4"
+          d["depends"]["fabricloader"] = ">=0.16.9"
+          d["depends"]["java"] = ">=21"
+          d["depends"]["fabric-api"] = "*"
+          json.dump(d, open(p, "w"), indent=2)
+          PY
+          fi
+
+          echo "Project found: $PROJECT"
+          echo "project_dir=$PROJECT" >> "$GITHUB_OUTPUT"
+
+      - name: Install Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.11.1'
-
-      - name: Build FarmBot
+          
+          - name: Build FarmBot
+        working-directory: ${{ steps.locate.outputs.project_dir }}
         run: gradle --no-daemon clean build
 
       - name: Verify JAR
-        shell: bash
+        working-directory: ${{ steps.locate.outputs.project_dir }}
         run: |
-          echo "Checking generated files..."
           ls -lah build/libs/
-          JAR=$(find build/libs -maxdepth 1 -name '*.jar' ! -name '*-sources.jar' | head -n 1)
-          if [ -z "$JAR" ]; then
-            echo "ERROR: JAR not generated!"
-            exit 1
-          fi
-          echo "SUCCESS: $JAR"
+          find build/libs -maxdepth 1 -name '*.jar' \
+            ! -name '*-sources.jar' | grep .
 
-      - name: Upload FarmBot JAR
+      - name: Upload finished mod
         uses: actions/upload-artifact@v4
         with:
           name: FarmBot-Fabric-1.21.4
-          path: build/libs/*.jar
+          path: ${{ steps.locate.outputs.project_dir }}/build/libs/*.jar
           if-no-files-found: error
